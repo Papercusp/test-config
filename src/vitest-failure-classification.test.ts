@@ -1,5 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { isVitestAssertionFailure } from './vitest-failure-classification.mjs';
+import { classifyAssertionErrorNames, isVitestAssertionFailure } from './vitest-failure-classification.mjs';
+
+describe('classifyAssertionErrorNames (WI-6554700010076333)', () => {
+  it('is true only when every structured name is an assertion class', () => {
+    expect(classifyAssertionErrorNames(['AssertionError'])).toBe(true);
+    expect(classifyAssertionErrorNames(['AssertionError', 'TestingLibraryElementError'])).toBe(true);
+    expect(classifyAssertionErrorNames(['AssertionError', 'TypeError'])).toBe(false);
+    expect(classifyAssertionErrorNames(['Error'])).toBe(false);
+    expect(classifyAssertionErrorNames(['assertionerror'])).toBe(false);
+  });
+
+  it('returns null instead of guessing when the name set is missing or not all usable', () => {
+    for (const names of [undefined, null, [], 'AssertionError', ['AssertionError', ''], ['AssertionError', '  '],
+      ['AssertionError', 3], ['AssertionError', undefined]]) {
+      expect(classifyAssertionErrorNames(names), JSON.stringify(names) ?? 'undefined').toBeNull();
+    }
+  });
+});
 
 describe('isVitestAssertionFailure', () => {
   it('recognizes the serialized Vitest AssertionError header', () => {

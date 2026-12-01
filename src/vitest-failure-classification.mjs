@@ -19,6 +19,29 @@ export function isVitestAssertionFailure(failureMessages) {
   });
 }
 
+const ASSERTION_ERROR_NAMES = new Set(['AssertionError', 'TestingLibraryElementError']);
+
+/**
+ * Classify a failed case from the structured `name` of every error it raised.
+ *
+ * Vitest rewrites only `error.stack` when it re-throws an async matcher
+ * failure (copyStackTrace in throwWithCause, for expect.poll and
+ * resolves/rejects), so the serialized stack header can read `Error: …` while
+ * the thrown object is still an AssertionError. A TypeError thrown by a polled
+ * callback keeps its own name. The name therefore discriminates where the
+ * header cannot.
+ *
+ * Returns true when every name is an assertion class, false when any name is
+ * another non-empty class, and null when the names are missing, empty, or not
+ * all non-empty strings. Callers must fall back to isVitestAssertionFailure on
+ * null; this function never guesses from partial coverage.
+ */
+export function classifyAssertionErrorNames(names) {
+  if (!Array.isArray(names) || names.length === 0) return null;
+  if (!names.every((name) => typeof name === 'string' && name.trim() !== '')) return null;
+  return names.every((name) => ASSERTION_ERROR_NAMES.has(name));
+}
+
 function isPollAssertion(header, message) {
   // expect.poll() rethrows its final failure through throwWithCause(), which
   // copies the stack captured inside Vitest's own __VITEST_POLL_CHAIN__, so a
