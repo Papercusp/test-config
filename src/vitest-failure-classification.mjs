@@ -1,8 +1,9 @@
 /**
  * Vitest's JSON reporter stores error.stack || error.message in failureMessages,
  * not the Error object or a separate class field. Vitest replaces the stack of
- * promise AssertionErrors with a captured plain Error stack, so those shapes
- * additionally need an assertion message and the immediate matcher origin.
+ * promise AssertionErrors and of expect.poll() failures with a captured plain
+ * Error stack, so those shapes additionally need an assertion message and the
+ * immediate Vitest origin frame.
  */
 export function isVitestAssertionFailure(failureMessages) {
   if (!Array.isArray(failureMessages)) return false;
@@ -13,8 +14,20 @@ export function isVitestAssertionFailure(failureMessages) {
       || header.startsWith('AssertionError:')
       || header.startsWith('AssertionError [')
       || isPromiseAssertion(header, message)
+      || isPollAssertion(header, message)
       || isTestingLibraryQueryAssertion(header, message);
   });
+}
+
+function isPollAssertion(header, message) {
+  // expect.poll() rethrows its final failure through throwWithCause(), which
+  // copies the stack captured inside Vitest's own __VITEST_POLL_CHAIN__, so a
+  // matcher AssertionError serializes as `Error: expected …`. An exception
+  // thrown by the polled callback takes the same path, so require BOTH the
+  // matcher message and Vitest's poll chain as the immediate first frame.
+  if (!/^Error: expected /.test(header)) return false;
+  const origin = message.split(/\r?\n/).find((line) => /^\s*at /.test(line));
+  return /^\s*at (?:Proxy\.)?__VITEST_POLL_CHAIN__ \((?:file:\/\/)?[^\r\n]*[/\\]node_modules[/\\]vitest[/\\]dist[/\\][^\r\n]*\.js:\d+:\d+\)$/.test(origin ?? '');
 }
 
 function isTestingLibraryQueryAssertion(header, message) {

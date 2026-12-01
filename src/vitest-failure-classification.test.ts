@@ -83,6 +83,50 @@ describe('isVitestAssertionFailure', () => {
     expect(isVitestAssertionFailure([`${header}\n${frame}`, 'Error: afterAll failed'])).toBe(false);
   });
 
+  async function serializedPollFailure(fn: () => unknown): Promise<string | undefined> {
+    let failure: Error | undefined;
+    try {
+      await expect.poll(fn, { timeout: 40, interval: 10 }).toBe(true);
+    } catch (error) {
+      failure = error as Error;
+    }
+    return failure?.stack || failure?.message;
+  }
+
+  it('recognizes an actual expect.poll matcher failure after stack serialization', async () => {
+    // WI-6554700010076332: Vitest rethrows the final poll failure with the stack captured in
+    // __VITEST_POLL_CHAIN__, so the serialized header is a plain `Error: expected …`.
+    const serialized = await serializedPollFailure(() => ({ code: 'network_error' }));
+    expect(serialized).toMatch(/^Error: expected /);
+    expect(serialized).toMatch(/\n\s*at (?:Proxy\.)?__VITEST_POLL_CHAIN__ \(/);
+    expect(isVitestAssertionFailure([serialized])).toBe(true);
+  });
+
+  it('does not credit an exception thrown by the polled callback itself', async () => {
+    const serialized = await serializedPollFailure(() => {
+      throw new TypeError('fetch failed');
+    });
+    expect(serialized).toMatch(/__VITEST_POLL_CHAIN__/);
+    expect(isVitestAssertionFailure([serialized])).toBe(false);
+  });
+
+  it('requires the poll matcher message and the immediate Vitest poll-chain origin', () => {
+    const header = "Error: expected { code: 'network_error', …(9) } to be true // Object.is equality";
+    const frame = '    at Proxy.__VITEST_POLL_CHAIN__ (file:///repo/node_modules/vitest/dist/chunks/test.DNmyFkvJ.js:3748:47)';
+    const caller = '    at /repo/templates/app/checks/browser-replay.integration.test.ts:516:17';
+    expect(isVitestAssertionFailure([`${header}\n${frame}\n${caller}`])).toBe(true);
+    expect(isVitestAssertionFailure([`${header}\n${frame.replace('Proxy.', '')}`])).toBe(true);
+    for (const message of [
+      header,
+      `${header}\n${caller}\n${frame}`,
+      `${header}\n    at Proxy.__VITEST_POLL_CHAIN__ (file:///repo/domain.ts:4:3)`,
+      `${header}\n    at Proxy.__VITEST_POLL_CHAIN__ (file:///repo/node_modules/other-lib/dist/index.js:4:3)`,
+      `Error: domain request failed\n${frame}`,
+      `TypeError: expected a response\n${frame}`,
+    ]) expect(isVitestAssertionFailure([message]), message).toBe(false);
+    expect(isVitestAssertionFailure([`${header}\n${frame}`, 'Error: afterAll failed'])).toBe(false);
+  });
+
   it('does not treat runtime exceptions or arbitrary failure text as assertion evidence', () => {
     expect(isVitestAssertionFailure([
       'TypeError: guard is not a function\n    at guard.test.ts:4:3',
