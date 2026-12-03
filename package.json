@@ -56,6 +56,7 @@
       "import": "./src/pg.ts",
       "default": "./src/pg.ts"
     },
+    "./org-test-template": "./src/org-test-template.ts",
     "./owned-test-db-cleanup": {
       "types": "./src/owned-test-db-cleanup.ts",
       "import": "./src/owned-test-db-cleanup.ts",

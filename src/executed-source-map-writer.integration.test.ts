@@ -10,30 +10,17 @@
  * catches the error and logs it to stderr only, so the gate silently recorded
  * zero proofs and reuse never applied.
  *
- * The schema is built from the REAL migrations that define the table (1132 +
- * 1236), never a hand-rolled CREATE TABLE, so this fixture cannot fall behind a
- * later column addition.
+ * Each run clones the fully migrated org schema so that writing a pass also
+ * exercises the triggers and relations that depend on it.
  *
  * Requires Docker (shared testcontainers PG).
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import postgres from 'postgres';
 import { createFreshTestDb, type MigratedTestDb } from './pg-migrate.ts';
+import { orgTemplateKey, provisionOrgTemplate } from './org-test-template.ts';
 import { writeExecutedSourceRows, type ExecutedSourceRow } from './executed-source-map-reporter.ts';
 import type { PgHandle } from './admin-test-runs-reporter.ts';
-
-const SQL_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../papercusp/libs/db/sql');
-
-/** Every armed migration that touches the table, in filename (= apply) order. */
-function tableMigrations(): string[] {
-  return readdirSync(SQL_DIR)
-    .filter((f) => f.endsWith('.sql'))
-    .filter((f) => readFileSync(join(SQL_DIR, f), 'utf8').includes('test_executed_sources'))
-    .sort();
-}
 
 const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
@@ -49,20 +36,9 @@ describe('writeExecutedSourceRows against real Postgres (WI-10003597)', () => {
   let handle: PgHandle;
 
   beforeAll(async () => {
-    const migrations = tableMigrations();
-    // Positive control: if the migration dir moved, fail loudly instead of testing nothing.
-    expect(migrations.length).toBeGreaterThanOrEqual(2);
     db = await createFreshTestDb({
       prefix: 'itesm',
-      provision: async (url) => {
-        const p = postgres(url, { max: 1, onnotice: () => {} });
-        try {
-          await p.unsafe('CREATE SCHEMA IF NOT EXISTS harness_shared');
-          for (const f of migrations) await p.unsafe(readFileSync(join(SQL_DIR, f), 'utf8'));
-        } finally {
-          await p.end();
-        }
-      },
+      template: { key: orgTemplateKey(), provision: provisionOrgTemplate },
     });
     sql = postgres(db.url, { max: 2, onnotice: () => {} });
     handle = { sql } as unknown as PgHandle;
@@ -71,6 +47,20 @@ describe('writeExecutedSourceRows against real Postgres (WI-10003597)', () => {
   afterAll(async () => {
     await sql?.end();
     await db?.drop();
+  });
+
+  it('exercises the installed review receipt triggers on each source relation', async () => {
+    const triggers = await sql<{ relation: string }[]>`
+      SELECT c.relname AS relation FROM pg_trigger t
+      JOIN pg_class c ON c.oid = t.tgrelid
+      WHERE c.relnamespace = 'harness_shared'::regnamespace
+        AND c.relname IN ('test_runs', 'test_executed_sources', 'test_pass_reuse_candidate_receipts')
+        AND t.tgfoid = 'harness_shared.emit_pr_receipt_change_notify()'::regprocedure
+        AND t.tgenabled IN ('O', 'A') AND NOT t.tgisinternal
+      ORDER BY c.relname`;
+    expect(triggers.map((trigger) => trigger.relation)).toEqual([
+      'test_executed_sources', 'test_pass_reuse_candidate_receipts', 'test_runs',
+    ]);
   });
 
   it('confirms an exact original pass for a later candidate and retires its confirmation with the source', async () => {

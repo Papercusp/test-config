@@ -170,8 +170,8 @@ const HARNESS_ZERO_FIXTURE_SOURCES = [
     ),
   },
   {
-    name: "operator-core-org-test-db",
-    url: new URL("../../../packages/operator-core/test/_org-test-db.ts", import.meta.url),
+    name: "org-test-template",
+    url: new URL("./org-test-template.ts", import.meta.url),
   },
 ].flatMap(({ name, url }) => {
   const path = fileURLToPath(url);
