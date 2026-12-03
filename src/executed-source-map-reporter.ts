@@ -55,7 +55,6 @@ import {
   inferWorkspaceRoot,
   isMutationProbeRun,
   tryGetPg,
-  type PgHandle,
   type WorktreeGitSnapshot,
 } from './admin-test-runs-reporter';
 import type { RecordedTestPopulation, PopulationCaptureStatus, RecordedSourceSubmodules, RecordedSourceBytes } from './execution-details';
@@ -541,7 +540,10 @@ function moduleIsIsolated(testModule: TestModule): boolean {
  * runtime's rows at OTHER shas for the same files. A result from another interpreter must never
  * retire this runtime's proofs, even when both run in the same install and context.
  */
-export async function writeExecutedSourceRows(flush: ExecutedSourceFlush, pg?: PgHandle): Promise<void> {
+export async function writeExecutedSourceRows(
+  flush: ExecutedSourceFlush,
+  pg?: { sql: (strings: TemplateStringsArray, ...values: (string | null)[]) => Promise<unknown> } | null,
+): Promise<void> {
   const handle = pg ?? (await tryGetPg());
   if (!handle) return;
   const { sql } = handle;
