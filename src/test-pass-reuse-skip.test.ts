@@ -14,6 +14,8 @@ import {
   executedSourceRunContext,
   executedSourceRunnerIdentity,
   normalizeReuseSkipFiles,
+  projectReuseReceipts,
+  readAppliedReuseSelection,
   resolveReuseSkipExclude,
   resolveReuseSkipFiles,
   resolvePartialResumeSkipExclude,
@@ -90,6 +92,24 @@ describe('resolveReuseSkipExclude', () => {
   const logs: string[] = [];
   const log = (l: string) => logs.push(l);
   afterEach(() => logs.splice(0));
+
+  it('binds only unique original passes to literal file exclusions of the applied manifest and project', () => {
+    const origin = { recordedSha: 'a'.repeat(40), recordedAtMs: 12345, runGroupId: 'original' };
+    const files = ['a.test.ts', 'b.test.ts', '[c].test.ts', 'd.test.ts'];
+    const passes = files.map(file => ({ ...origin, testFile: 'packages/p/' + file }));
+    const env = { [PC_TEST_REUSE_SKIP_LIST_ENV]: listFile({ ...here(), files,
+      receipts: [...passes, passes[0], { ...origin, testFile: 'packages/other/b.test.ts' }] }) };
+    const applied = readAppliedReuseSelection(env, log)!;
+    const project = { root: '/repo/packages/p', exclude: resolveReuseSkipExclude(env, log).filter(f => f !== 'b.test.ts'),
+      provide: { papercuspTestLayer: 'unit', papercuspReuseSelection: applied.digest } };
+    expect(projectReuseReceipts(applied, '/repo', project)).toEqual([passes[2], passes[3]]);
+    expect(projectReuseReceipts(applied, '/repo', { ...project, root: '/repo-elsewhere' })).toEqual([]);
+    expect(projectReuseReceipts(applied, '/repo', { ...project, provide: {} })).toEqual([]);
+    const changed = readAppliedReuseSelection({ [PC_TEST_REUSE_SKIP_LIST_ENV]: listFile({
+      ...here(), files, receipts: passes.map(p => ({ ...p, runGroupId: 'replacement' })),
+    }) }, log)!;
+    expect(projectReuseReceipts(changed, '/repo', project)).toEqual([]);
+  });
 
   it('is inert when the channel is not in use', () => {
     expect(resolveReuseSkipExclude({}, log)).toEqual([]);

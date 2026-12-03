@@ -19,7 +19,7 @@ import { resolveLaneInclude, type TestLane } from './lane-split.ts';
 import { ensurePapercuspTmpdir } from './tmpdir-guard.ts';
 import { configureTestDockerHost } from './test-docker-route.ts';
 // gate-file-level-test-reuse-2026-09-27 P-008: per-file pass reuse (PC_TEST_REUSE_SKIP_LIST).
-import { resolvePartialResumeSkipExclude, resolveReuseSkipExclude } from './test-pass-reuse-skip.ts';
+import { escapeGlobLiteral, readAppliedReuseSelection, resolvePartialResumeSkipExclude } from './test-pass-reuse-skip.ts';
 import type { RecordedRuntimeEnvironment } from './execution-details.ts';
 import { observeViteTransformOptions } from './configuration-snapshot.ts';
 import { installAppliedCompilerInputCapture } from './applied-compiler-inputs.ts';
@@ -301,6 +301,7 @@ interface GateOwnedParts {
   leadingGlobalSetup: string[];
   /** Exclude globs for files whose pass proof is still valid at the judged sha. */
   reuseSkipExclude: string[];
+  reuseSelection?: string;
   /** Excludes only the source-bound completed files of an explicitly resumed integration run. */
   partialResumeExclude: string[];
   experimental: { importDurations: { limit: number; print: false } } | undefined;
@@ -308,6 +309,7 @@ interface GateOwnedParts {
 
 function gateOwnedParts(layer: TestLayer, env: NodeJS.ProcessEnv): GateOwnedParts {
   const executedSourceMap = executedSourceMapConfig(env);
+  const reuse = layer === 'unit' ? readAppliedReuseSelection(env) : null;
   const coverageRequested = process.argv.some(arg => /^--coverage(?:$|\.(?:enabled|provider)(?:=|$)|=true$)/.test(arg));
   return {
     ...(env.GREEN_CHECKPOINT === '1' && layer !== 'browser'
@@ -327,7 +329,8 @@ function gateOwnedParts(layer: TestLayer, env: NodeJS.ProcessEnv): GateOwnedPart
       ...(env.GREEN_CHECKPOINT === '1' && layer !== 'browser' ? [TEST_TIMEOUT_HISTORY_GLOBAL_SETUP] : [])],
     // affected-tests arms the skip channel for unit vitest tasks alone, and the reader re-checks
     // run context + runner identity (a declined list means every file runs).
-    reuseSkipExclude: layer === 'unit' ? resolveReuseSkipExclude(env) : [],
+    reuseSkipExclude: reuse?.list.files.map(escapeGlobLiteral) ?? [],
+    ...(reuse && Array.isArray(reuse.list.receipts) ? { reuseSelection: reuse.digest } : {}),
     // This channel is deliberately separate from pass reuse and is only available to integration
     // tasks with the explicit parent-watchdog resume rail armed.
     partialResumeExclude: layer === 'integration' ? resolvePartialResumeSkipExclude(env) : [],
@@ -347,7 +350,7 @@ export interface GateParticipationOptions {
 export interface GateParticipationFragment {
   runner?: string;
   pool?: PoolRunnerInitializer;
-  provide: { papercuspTestLayer: 'unit' };
+  provide: { papercuspTestLayer: 'unit'; papercuspReuseSelection?: string };
   reporters: string[];
   setupFiles: string[];
   /** The host preflight. Pass the workspace's own globalSetup through `opts.globalSetup`. */
@@ -374,7 +377,7 @@ export function gateParticipationConfig(
   return {
     ...(gate.runner ? { runner: gate.runner } : {}),
     ...(gate.pool ? { pool: gate.pool } : {}),
-    provide: { papercuspTestLayer: 'unit' },
+    provide: { papercuspTestLayer: 'unit', ...(gate.reuseSelection && { papercuspReuseSelection: gate.reuseSelection }) },
     reporters: ['default', ...gate.reporters],
     setupFiles: [...gate.leadingSetupFiles, ...(opts.setupFiles ?? [])],
     globalSetup: [...gate.leadingGlobalSetup, ...(opts.globalSetup ?? [])],
@@ -817,7 +820,7 @@ export function defineVitestConfig(opts: DefineVitestConfigOptions): UserConfig 
       ...(gate.runner ? { runner: gate.runner } : {}),
       // The reporter reads the executing project's config, including when CLI
       // reporter overrides are used. This is runtime evidence, not a caller label.
-      provide: { papercuspTestLayer: layer },
+      provide: { papercuspTestLayer: layer, ...(gate.reuseSelection && { papercuspReuseSelection: gate.reuseSelection }) },
       // A lane run enumerates its files EXPLICITLY (content-derived membership); everything
       // else keeps the layer's globs, byte-for-byte as before. P-001: either form is then
       // narrowed by the PC_TEST_FILTER_LIST selection when the runner provides one.

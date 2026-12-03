@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TestModule } from 'vitest/node';
 import * as runtimeProof from './runtime-proof.ts';
 import { jsonChunks, jsonSha256, readCompletionJsonSync } from '../../../scripts/lib/completion-snapshot.mjs';
-import { executedSourceOriginalsPlugin } from './vitest-config';
+import { executedSourceOriginalsPlugin, gateParticipationConfig } from './vitest-config';
 // The router stays plain Node; exercise its output routing with the real reporter.
 // @ts-expect-error the executable .mjs router has no declaration file
 import { perGroupVitestEnv } from '../../../scripts/test-files.mjs';
@@ -392,6 +392,7 @@ describe('ExecutedSourceMapReporter', () => {
       PC_EXECUTED_SOURCE_MAP_OUT_ENV,
       PC_EXECUTED_SOURCE_MAP_RESULT_ENV,
       'PAPERCUSP_TEST_RUN_GROUP',
+      'PC_TEST_REUSE_SKIP_LIST',
       'PAPERCUSP_CHECKPOINT_QUALIFICATION_ATTEMPT_ID',
       'PAPERCUSP_MUTATION_PROBE',
       'PAPERCUSP_MUTATION_PHASE',
@@ -459,6 +460,35 @@ describe('ExecutedSourceMapReporter', () => {
     const out = readOutSnapshot(join(tmp, 'out.json'));
     expect(out).toMatchObject({ workspaceName: '@papercusp/test-config', recordedSha: clean.commit, worktreeDirty: false, skipped: 0 });
     expect(out.rows).toHaveLength(1);
+  });
+
+  it('confirms the original excluded pass at the observed clean candidate, including a zero-execution run', async () => {
+    const host = { name: 'node', version: '25.1.0', executable: '/runtime/node',
+      binarySha256: 'a'.repeat(64), platform: 'linux', arch: 'x64', nativeDependencyGeneration: 'b'.repeat(64),
+      lockfileSha256: 'c'.repeat(64), configurationSha256: 'd'.repeat(64) };
+    const worker = { ...host, configurationSha256: 'e'.repeat(64) };
+    vi.spyOn(runtimeProof, 'captureCurrentRuntimeProofIdentity').mockReturnValue(host);
+    vi.mocked(runtimeProof.captureVitestWorkerProofIdentity).mockReturnValue(worker);
+    const origin = { recordedSha: 'a'.repeat(40), runGroupId: 'original', recordedAtMs: 12345,
+      testFile: 'libs/test-config/src/one.test.ts' };
+    process.env.PC_TEST_REUSE_SKIP_LIST = join(tmp, 'selection.json');
+    writeFileSync(process.env.PC_TEST_REUSE_SKIP_LIST, JSON.stringify({ schema: 1, files: ['src/one.test.ts'],
+      runContext: executedSourceRunContext(), runnerIdentity: executedSourceRunnerIdentity(), judgedSha: clean.commit, receipts: [origin] }));
+    const { provide, exclude } = gateParticipationConfig({}, { ...process.env, PC_EXECUTED_SOURCE_MAP_WORKSPACE: '' });
+    const ctx = { projects: [{ config: { root: join(REPO_ROOT, 'libs/test-config'), provide, exclude } }] } as never;
+    const finish = async (observation = clean, success = true) => {
+      const { r, flushes } = reporter(snapshot(observation));
+      await r.onInit(ctx);
+      await r.onTestRunEnd([], [], success ? 'passed' : 'failed');
+      return flushes;
+    };
+    expect(await finish()).toEqual([expect.objectContaining({ rows: [], recordedSha: clean.commit, runGroupId: 'grp-1',
+      runnerIdentity: executedSourceRunnerIdentity(), reusedPasses: [{ ...origin, workerIdentity: 'proof-v3 ' + runtimeProof.runtimeProofFingerprint(worker) }] })]);
+    expect(await finish({ ...clean, commit: 'b'.repeat(40) })).toEqual([]);
+    expect(await finish({ ...clean, porcelain: ' M file' })).toEqual([]);
+    expect(await finish(clean, false)).toEqual([]);
+    process.env[PC_EXECUTED_SOURCE_MAP_NO_PERSIST_ENV] = '1';
+    expect(await finish()).toEqual([]);
   });
 
   it('keeps the host skip identity while validating a distinct intended worker invocation', async () => {

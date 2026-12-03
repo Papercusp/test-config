@@ -73,6 +73,33 @@ describe('writeExecutedSourceRows against real Postgres (WI-10003597)', () => {
     await db?.drop();
   });
 
+  it('confirms an exact original pass for a later candidate and retires its confirmation with the source', async () => {
+    const workspaceName = '@probe/reuse-confirmation';
+    const base = { workspaceName, recordedGitDir: GIT_DIR, runContext: 'green-checkpoint', runnerIdentity: 'recording-host' };
+    const testFile = 'lib/review.test.ts';
+    const record = row(testFile, { workspaceName, inputsCaptured: true });
+    await writeExecutedSourceRows({ ...base, recordedSha: SHA_A, runGroupId: 'origin', rows: [record] }, handle);
+    const [source] = await sql`SELECT floor(extract(epoch FROM recorded_at)*1000)::bigint AS ms
+      FROM harness_shared.test_executed_sources WHERE workspace_name = ${workspaceName}`;
+    const pass = { testFile, recordedSha: SHA_A, runGroupId: 'origin', recordedAtMs: Number(source!.ms), workerIdentity: 'candidate-worker' };
+    const candidate = { ...base, rows: [], recordedSha: SHA_B, runGroupId: 'candidate', reusedPasses: [pass] };
+    const read = () => sql`SELECT original_run_group_id, candidate_run_group_id, candidate_worker_identity FROM
+      harness_shared.test_pass_reuse_candidate_receipts WHERE workspace_name = ${workspaceName}`;
+    for (const change of [{ runContext: 'clean-local' }, { recordedGitDir: '/another/.git' }, { runnerIdentity: 'other' },
+      { reusedPasses: [{ ...pass, runGroupId: 'other' }] }, { reusedPasses: [{ ...pass, recordedAtMs: pass.recordedAtMs + 1 }] }]) {
+      await writeExecutedSourceRows({ ...candidate, ...change }, handle);
+    }
+    expect(await read()).toEqual([]);
+    await writeExecutedSourceRows(candidate, handle);
+    await writeExecutedSourceRows(candidate, handle);
+    expect(await read()).toEqual([{ original_run_group_id: 'origin', candidate_run_group_id: 'candidate', candidate_worker_identity: 'candidate-worker' }]);
+    expect(await sql`SELECT recorded_sha FROM harness_shared.test_executed_sources WHERE workspace_name = ${workspaceName}`)
+      .toEqual([{ recorded_sha: SHA_A }]);
+    await writeExecutedSourceRows({ ...candidate, reusedPasses: [], retiredFiles: [testFile] }, handle);
+    await writeExecutedSourceRows(candidate, handle);
+    expect(await read()).toEqual([]);
+  });
+
   it('P005 a Bun failure preserves the current Node proof, while a Node failure retires it', async () => {
     const workspaceName = '@probe/runtime-separated';
     const testFile = 'src/runtime.test.ts';

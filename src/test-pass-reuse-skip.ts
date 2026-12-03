@@ -12,7 +12,9 @@
 // identity from a probe of the node its task would spawn; if that guess was wrong the list is
 // dropped here and every file runs. Every failure mode runs MORE tests, never fewer.
 
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { isAbsolute, relative, sep } from 'node:path';
 import * as runtimeProof from './runtime-proof.ts';
 import { inferWorkspaceRoot } from './admin-test-runs-reporter.ts';
 
@@ -55,6 +57,44 @@ export interface ReuseSkipList {
   runContext: string;
   runnerIdentity: string;
   judgedSha: string;
+  receipts?: unknown;
+}
+
+export interface SelectedPassReceipt {
+  testFile: string;
+  recordedSha: string;
+  runGroupId: string;
+  recordedAtMs: number;
+}
+
+export interface AppliedReuseSelection {
+  list: ReuseSkipList;
+  digest: string;
+}
+
+/** The selector names files relative to the workspace, the source map relative
+ * to the repository. Require the exact exclusion that the project installed. */
+export function projectReuseReceipts(selection: AppliedReuseSelection, repoRoot: string,
+  project: { root: string; exclude: readonly string[]; provide?: Record<string, unknown> }): SelectedPassReceipt[] {
+  if (project.provide?.papercuspTestLayer !== 'unit' ||
+      project.provide.papercuspReuseSelection !== selection.digest ||
+      !Array.isArray(selection.list.receipts) || !isAbsolute(project.root)) return [];
+  const prefix = relative(repoRoot, project.root).split(sep).join('/');
+  if (isAbsolute(prefix) || prefix === '..' || prefix.startsWith('../')) return [];
+  const excluded = new Set(project.exclude);
+  const selected = new Set(selection.list.files.filter(file =>
+    file.split('/').every(segment => segment && segment !== '.' && segment !== '..') &&
+    excluded.has(escapeGlobLiteral(file))).map(file => prefix ? prefix + '/' + file : file));
+  const receipts = new Map<string, SelectedPassReceipt | null>();
+  for (const entry of selection.list.receipts) {
+    if (!entry || !selected.has(entry.testFile)) continue;
+    const valid = typeof entry.recordedSha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(entry.recordedSha) &&
+      typeof entry.runGroupId === 'string' && entry.runGroupId.trim() && Number.isSafeInteger(entry.recordedAtMs) && entry.recordedAtMs > 0;
+    receipts.set(entry.testFile, valid && !receipts.has(entry.testFile) ? {
+      testFile: entry.testFile, recordedSha: entry.recordedSha, runGroupId: entry.runGroupId, recordedAtMs: entry.recordedAtMs,
+    } : null);
+  }
+  return [...receipts.values()].filter((receipt): receipt is SelectedPassReceipt => receipt !== null);
 }
 
 export type ReuseSkipDecision =
@@ -167,17 +207,26 @@ export function resolveReuseSkipFiles(
   env: NodeJS.ProcessEnv = process.env,
   log: (line: string) => void = (line) => process.stderr.write(`${line}\n`),
 ): string[] {
+  return readAppliedReuseSelection(env, log)?.list.files ?? [];
+}
+
+export function readAppliedReuseSelection(
+  env: NodeJS.ProcessEnv = process.env,
+  log: (line: string) => void = (line) => process.stderr.write(`${line}\n`),
+): AppliedReuseSelection | null {
   const listPath = env[PC_TEST_REUSE_SKIP_LIST_ENV]?.trim();
-  if (!listPath) return [];
+  if (!listPath) return null;
   let list: ReuseSkipList;
+  let body: string;
   try {
-    list = parseReuseSkipList(readFileSync(listPath, 'utf8'));
+    body = readFileSync(listPath, 'utf8');
+    list = parseReuseSkipList(body);
   } catch (error) {
     log(
       `[test-pass-reuse] UNREADABLE ${listPath} (${error instanceof Error ? error.message : String(error)}) — ` +
         `running every file (more tests, never fewer)`,
     );
-    return [];
+    return null;
   }
   const decision = decideReuseSkip(list, {
     runContext: executedSourceRunContext(env),
@@ -185,11 +234,11 @@ export function resolveReuseSkipFiles(
   });
   if (!decision.applied) {
     log(`[test-pass-reuse] DECLINED: ${decision.reason} — running every file`);
-    return [];
+    return null;
   }
   log(
     `[test-pass-reuse] skipping ${decision.skipped} file(s) with a valid pass proof at ` +
       `${list.judgedSha.slice(0, 12)} (root=${process.cwd()}) from ${listPath}`,
   );
-  return normalizeReuseSkipFiles(list.files);
+  return { list: { ...list, files: normalizeReuseSkipFiles(list.files) }, digest: createHash('sha256').update(body).digest('hex') };
 }

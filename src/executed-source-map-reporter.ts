@@ -96,12 +96,16 @@ export interface ExecutedSourceFlush {
   workspaceName?: string;
   runContext?: string | null;
   runnerIdentity?: string | null;
+  reusedPasses?: CandidatePassReceipt[];
 }
+
+type CandidatePassReceipt = SelectedPassReceipt & { workerIdentity: string };
 
 // The run context + runner identity a row is stamped with. ONE definition, shared with the
 // consumer side (test-pass-reuse-skip.ts re-checks both before skipping a file), so the value
 // recorded and the value compared can never drift apart (D-004 rules 1 and 6).
-import { executedSourceRunContext, executedSourceRunnerIdentity, REUSE_PROOF_FORMAT } from './test-pass-reuse-skip';
+import { executedSourceRunContext, executedSourceRunnerIdentity, projectReuseReceipts, readAppliedReuseSelection,
+  REUSE_PROOF_FORMAT, type SelectedPassReceipt } from './test-pass-reuse-skip';
 export { executedSourceRunContext, executedSourceRunnerIdentity };
 
 interface ConfigDepsSource {
@@ -614,6 +618,27 @@ export async function writeExecutedSourceRows(flush: ExecutedSourceFlush, pg?: P
          AND runner_identity IS NOT DISTINCT FROM ${flush.runnerIdentity ?? null}::text
     `;
   }
+  const reused = flush.reusedPasses;
+  if (!reused?.length || !flush.workspaceName || !flush.runGroupId || !flush.runContext || !flush.runnerIdentity) return;
+  for (let offset = 0; offset < reused.length; offset += EXECUTED_SOURCE_MAP_CHUNK) {
+    const chunk = JSON.stringify(reused.slice(offset, offset + EXECUTED_SOURCE_MAP_CHUNK));
+    await sql`
+      INSERT INTO harness_shared.test_pass_reuse_candidate_receipts
+        (workspace_name, test_file, recorded_sha, run_context, recorded_git_dir, runner_identity,
+         original_run_group_id, original_recorded_at, candidate_sha, candidate_run_group_id, candidate_worker_identity)
+      SELECT s.workspace_name, s.test_file, s.recorded_sha, s.run_context, s.recorded_git_dir, s.runner_identity,
+             s.run_group_id, s.recorded_at, ${flush.recordedSha}, ${flush.runGroupId}, r."workerIdentity"
+        FROM jsonb_to_recordset(${chunk}::text::jsonb)
+             AS r("testFile" text, "recordedSha" text, "runGroupId" text, "recordedAtMs" bigint, "workerIdentity" text)
+        JOIN harness_shared.test_executed_sources s
+          ON s.test_file = r."testFile" AND s.recorded_sha = r."recordedSha" AND s.run_group_id = r."runGroupId"
+         AND floor(extract(epoch FROM s.recorded_at) * 1000)::bigint = r."recordedAtMs"
+       WHERE s.workspace_name = ${flush.workspaceName} AND s.run_context = ${flush.runContext}
+         AND s.recorded_git_dir = ${flush.recordedGitDir} AND s.runner_identity = ${flush.runnerIdentity}
+         AND s.inputs_captured AND cardinality(s.opaque_reasons) = 0 AND s.test_file = ANY(s.executed_modules)
+      ON CONFLICT DO NOTHING
+    `;
+  }
 }
 
 function log(line: string): void {
@@ -819,6 +844,7 @@ export default class ExecutedSourceMapReporter implements Reporter {
   private finalizingCheckpoints = false;
   private acknowledgedCompletionIds = new Set<string>();
   private workerIdentities = new Map<runtimeProof.VitestWorkerProject, string | null>();
+  private reuseSelection: { judgedSha: string; runContext: string; runnerIdentity: string; receipts: CandidatePassReceipt[] } | null = null;
 
   private intendedWorkerIdentity(project: runtimeProof.VitestWorkerProject): string | null {
     const fingerprint = runtimeProof.runtimeProofFingerprint(runtimeProof.captureVitestWorkerProofIdentity({
@@ -926,6 +952,19 @@ export default class ExecutedSourceMapReporter implements Reporter {
     this.completionContext.runnerIdentity = reporterRunnerIdentity;
     this.workerIdentities.clear();
     for (const project of ctx.projects ?? []) this.workerIdentities.set(project, this.intendedWorkerIdentity(project));
+    const applied = readAppliedReuseSelection(process.env, () => {});
+    this.reuseSelection = null;
+    if (applied && Array.isArray(applied.list.receipts) && applied.list.runnerIdentity === reporterRunnerIdentity) {
+      const selected = new Map<string, CandidatePassReceipt | null>();
+      for (const project of ctx.projects ?? []) {
+        const workerIdentity = this.workerIdentities.get(project);
+        for (const pass of projectReuseReceipts(applied, this.repoRoot, project.config)) {
+          selected.set(pass.testFile, workerIdentity && !selected.has(pass.testFile) ? { ...pass, workerIdentity } : null);
+        }
+      }
+      this.reuseSelection = { judgedSha: applied.list.judgedSha, runContext: applied.list.runContext,
+        runnerIdentity: applied.list.runnerIdentity, receipts: [...selected.values()].filter((pass): pass is CandidatePassReceipt => pass !== null) };
+    }
     this.configDeps = resolveConfigDependencies(ctx);
     this.configEntries = resolveConfigEntries(ctx);
     this.configSourceCapture = this.armed.outPath
@@ -1302,7 +1341,7 @@ export default class ExecutedSourceMapReporter implements Reporter {
       log(`COMPLETION_ACK ids=${JSON.stringify(completionIds)} path=${JSON.stringify(outPath)}`);
   }
 
-  private async flushPending(): Promise<void> {
+  private async flushPending(completedSuccessfully = false): Promise<void> {
     if (!this.armed || this.flushed) return;
     this.flushed = true;
     this.discardCompletedInputs();
@@ -1387,7 +1426,13 @@ export default class ExecutedSourceMapReporter implements Reporter {
           files: [...this.fileResults],
         },
       });
-    if (rows.length === 0 && retiredFiles.length === 0) {
+    const selection = this.reuseSelection;
+    const observedFiles = new Set(this.fileResults.map(result => result.testFile));
+    const reusedPasses = completedSuccessfully && !isMutationProbeRun() && selection && recordedSha === selection.judgedSha &&
+      executedSourceRunContext() === selection.runContext && selection.runnerIdentity === this.completionContext.runnerIdentity &&
+      process.env.PAPERCUSP_TEST_RUN_GROUP?.trim()
+      ? selection.receipts.filter(receipt => !observedFiles.has(receipt.testFile)) : [];
+    if (rows.length === 0 && retiredFiles.length === 0 && reusedPasses.length === 0) {
       log(`nothing to record ${summary}`);
       report('nothing-to-record');
       return;
@@ -1439,6 +1484,7 @@ export default class ExecutedSourceMapReporter implements Reporter {
         recordedGitDir,
         runGroupId,
         retiredFiles,
+        ...(reusedPasses.length ? { reusedPasses } : {}),
         workspaceName: armed.workspaceName,
         runContext: executedSourceRunContext(),
         runnerIdentity: this.completionContext.runnerIdentity,
@@ -1497,7 +1543,7 @@ export default class ExecutedSourceMapReporter implements Reporter {
         if (!reason) this.nativeRun.gaps.push('run-end-reason-unobserved');
         if (!this.nativeRun.files.length) this.nativeRun.gaps.push('no-module-results');
       }
-      await this.flushPending();
+      await this.flushPending(reason === 'passed' && unhandledErrors?.length === 0);
     } catch {
       /* swallow — D-007 */
     } finally {
