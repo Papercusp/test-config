@@ -618,6 +618,23 @@ export function registeredVitestFileLayer(path: string): RecordedTestLayer | und
   return undefined;
 }
 
+/** The native Node test routes shared by test:file and isolated plan admission. */
+export const REGISTERED_NODE_TEST_ROUTES: ReadonlyArray<{
+  prefix: string; pathPattern: RegExp; cwd: string; nodeArgs?: readonly string[];
+}> = [
+  // Preserve each package's setup when a caller selects an individual file.
+  { prefix: 'tools/perf-test/wdio/', pathPattern: /\.node-test\.ts$/, cwd: 'tools/perf-test/wdio',
+    nodeArgs: ['--import', 'tsx'] },
+  { prefix: 'libs/papercusp/packages/cli/src/', pathPattern: /\.node-test\.ts$/, cwd: 'libs/papercusp/packages/cli',
+    nodeArgs: ['--test-global-setup=monorepo-host-preflight.mjs'] },
+  { prefix: 'scripts/', pathPattern: /\.test\.mjs$/, cwd: '.' },
+  { prefix: 'papercusp-desktop/test/', pathPattern: /\.test\.[cm]?js$/, cwd: 'papercusp-desktop' },
+];
+
+export function registeredNodeTestRoute(path: string) {
+  return REGISTERED_NODE_TEST_ROUTES.find(route => path.startsWith(route.prefix) && route.pathPattern.test(path));
+}
+
 /** Explicit node:test file layers (EI-28821566028028635). The router's native Node route has
  * no Vitest project to carry `provide.papercuspTestLayer`, so its recorder stamps `unit` for
  * every file EXCEPT the maintained, repository-relative paths declared here. This is the
