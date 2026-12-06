@@ -56,6 +56,9 @@ export interface VerifierSourceMutation {
 
 export interface VerifierDefinitionSource { commit: string; receiptPath: string }
 
+/** A separate Git subject selected by its own registered commit and receipt bytes. */
+type VerifierReceiptSelection = string | { path: string; commit: string; sha256: string };
+
 export interface VerifiedComparisonSources {
   applicationRoot: string;
   applicationCommit: string;
@@ -117,16 +120,26 @@ export function readVerifierComparisonSourcesSync(definitionRoot: string, defini
 }
 
 /** Reuse the full source census, never a supplied SHA or the enclosing Git HEAD. */
-export function readVerifierSourceReceiptSync(root: string, receiptPath = process.env.VERIFY_TAURI_SOURCE_RECEIPT,
+export function readVerifierSourceReceiptSync(root: string,
+  selection: VerifierReceiptSelection | undefined = process.env.VERIFY_TAURI_SOURCE_RECEIPT,
   options: { progress?: (record: VerifierSourceProgress) => void; mutation?: VerifierSourceMutation;
     onDirectory?: (path: string) => void } = {}): VerifierSourceReceipt {
+  const receiptPath = typeof selection === 'string' ? selection : selection?.path;
   if (!receiptPath) throw new VerifierSourceError('missing independent verifier source receipt');
   const receiptRel = relative(realpathSync(root), realpathSync(receiptPath));
   if (receiptRel !== '..' && !receiptRel.startsWith(`..${sep}`))
     throw new VerifierSourceError('verifier source receipt must be outside the archive');
-  const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
-  if (process.env.VERIFY_TAURI_SOURCE_REF && receipt.sourceCommit !== process.env.VERIFY_TAURI_SOURCE_REF)
+  const bytes = readFileSync(receiptPath);
+  if (typeof selection === 'object' && createHash('sha256').update(bytes).digest('hex') !== selection.sha256)
+    throw new VerifierSourceError('verifier source receipt differs from registered digest');
+  const receipt: VerifierSourceReceipt = JSON.parse(bytes.toString('utf8'));
+  if (typeof selection === 'object') {
+    if (!receipt.gitCheckout || receipt.sourceCommit !== selection.commit)
+      throw new VerifierSourceError('registered source requires its exact Git checkout');
+    if (options.mutation) throw new VerifierSourceError('registered source cannot admit a mutation');
+  } else if (process.env.VERIFY_TAURI_SOURCE_REF && receipt.sourceCommit !== process.env.VERIFY_TAURI_SOURCE_REF) {
     throw new VerifierSourceError('verifier source receipt differs from selected source ref');
+  }
   verifyVerifierSourceSync(root, receipt, { ...options, runtimeArtifacts: true });
   return receipt;
 }
@@ -136,7 +149,7 @@ export function readVerifierSourceReceiptSync(root: string, receiptPath = proces
  * its synchronous entry point. Resolve only after our worker has exited.
  */
 export function readVerifierSourceReceipt(root: string,
-  receiptPath = process.env.VERIFY_TAURI_SOURCE_RECEIPT,
+  receiptPath: VerifierReceiptSelection | undefined = process.env.VERIFY_TAURI_SOURCE_RECEIPT,
   options: { mutation?: VerifierSourceMutation; progress?: (record: VerifierSourceProgress) => void;
     signal?: AbortSignal } = {}): Promise<VerifierSourceReceipt> {
   return runVerifierSourceWorker({ root, receiptPath, mutation: options.mutation }, options);
@@ -147,7 +160,7 @@ export function readVerifierComparisonSources(root: string, definition: Verifier
   return runVerifierSourceWorker({ root, definition }, options);
 }
 
-function runVerifierSourceWorker<T>(workerData: { root: string; receiptPath?: string; mutation?: VerifierSourceMutation }
+function runVerifierSourceWorker<T>(workerData: { root: string; receiptPath?: VerifierReceiptSelection; mutation?: VerifierSourceMutation }
   | { root: string; definition: VerifierDefinitionSource },
   options: { progress?: (record: VerifierSourceProgress) => void; signal?: AbortSignal }): Promise<T> {
   return new Promise((resolveReceipt, reject) => {
